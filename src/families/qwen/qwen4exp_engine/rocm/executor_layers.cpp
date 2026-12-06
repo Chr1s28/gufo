@@ -986,11 +986,16 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         (void)hipStreamWaitEvent(stream, event, 0);
     }
   } z_join{stream_};
+  const auto* lora = active_lora_;
+  const bool has_ssm_in_lora = lora != nullptr && lora->any_ssm_in();
+  const bool has_ssm_ab_lora = lora != nullptr && lora->any_ssm_ab();
+  const bool has_ssm_out_lora = lora != nullptr && !lora->ssm_out.empty();
   if (!l.ssm_in.empty()) {
     // Wide prefill convolves QKV in the projection's LDS tile. The raw
     // boundary rows remain available for the rolling history update.
-    if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
+    if (!has_ssm_in_lora && !projections_ready && !speculative &&
+        WidePrefill(n_tokens) && n_tokens <= options_.max_batch &&
+        DenseF16Route(l.ssm_in, n_tokens)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
       // The Z rows feed only the output norm: the side stream computes them
       // beside the convolution boundary, the alpha/beta GEMM and the
@@ -1023,6 +1028,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         !Dense(l.ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
       return false;
     }
+    if (!projections_ready && has_ssm_in_lora) {
+      LaunchLoopLoraAdd(lora->ssm_qkv, x, s_.qkvz, 0, l.ssm_in.rows,
+                        s_.loop_rank, n_tokens, stream_);
+      LaunchLoopLoraAdd(lora->ssm_z, x, s_.qkvz, channels, l.ssm_in.rows,
+                        s_.loop_rank, n_tokens, stream_);
+    }
     qkv = s_.qkvz;
     z = s_.qkvz + channels;
     qkv_stride = z_stride = l.ssm_in.rows;
@@ -1041,6 +1052,12 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         return false;
       }
     }
+    if (has_ssm_in_lora) {
+      LaunchLoopLoraAdd(lora->ssm_qkv, x, s_.qkv, 0, channels, s_.loop_rank,
+                        n_tokens, stream_);
+      LaunchLoopLoraAdd(lora->ssm_z, x, s_.z, 0, c.SsmValueDim(), s_.loop_rank,
+                        n_tokens, stream_);
+    }
   }
   if (project_output)
     Prefetch(n_tokens, &l.hc_ffn.down, kPrefetchMixerBytes, &l.ssm_out,
@@ -1050,13 +1067,21 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   GdnAlphaBeta alpha_beta;
   if (!projections_ready) {
     const auto& w = l.ssm_alpha_beta;
-    if (w.format_state == nullptr && !MatrixRows(n_tokens) &&
-        w.rows == 2 * c.ssm_num_v_heads &&
+    if (!has_ssm_ab_lora && w.format_state == nullptr &&
+        !MatrixRows(n_tokens) && w.rows == 2 * c.ssm_num_v_heads &&
         (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
          w.type == GgmlType::kBF16)) {
       alpha_beta = {w.data, SmallType(w.type), x, s_.alpha_beta, w.cols};
-    } else if (!Dense(w, x, s_.alpha_beta, n_tokens, error_msg)) {
-      return false;
+    } else {
+      if (!Dense(w, x, s_.alpha_beta, n_tokens, error_msg)) {
+        return false;
+      }
+      if (has_ssm_ab_lora) {
+        LaunchLoopLoraAdd(lora->ssm_a, x, s_.alpha_beta, 0, w.rows,
+                          s_.loop_rank, n_tokens, stream_);
+        LaunchLoopLoraAdd(lora->ssm_b, x, s_.alpha_beta, c.ssm_num_v_heads,
+                          w.rows, s_.loop_rank, n_tokens, stream_);
+      }
     }
   }
   // Keep the same activation precision across prefill chunk boundaries.
@@ -1065,9 +1090,9 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   const bool tiled = MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= options_.max_batch;
-  const bool half_output = tiled && c.MatchGeometry().has_value() &&
-                           l.ssm_out.rows == c.hidden_size &&
-                           l.ssm_out.cols == c.SsmValueDim();
+  const bool half_output =
+      !has_ssm_out_lora && tiled && c.MatchGeometry().has_value() &&
+      l.ssm_out.rows == c.hidden_size && l.ssm_out.cols == c.SsmValueDim();
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
@@ -1115,14 +1140,31 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       AssignError(error_msg, "W8A8 GEMM failed");
       return false;
     }
+    if (has_ssm_out_lora) {
+      LaunchLoopLoraAdd(lora->ssm_out, s_.gdn_out, out, 0, l.ssm_out.rows,
+                        s_.loop_rank, n_tokens, stream_);
+    }
     return true;
   }
   if (out_q8_1) {
-    return Dense(l.ssm_out,
-                 Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim}, out,
-                 error_msg);
+    if (!Dense(l.ssm_out, Q8Input{s_.gdn_out, s_.gdn_q8_1, n_tokens, value_dim},
+               out, error_msg)) {
+      return false;
+    }
+    if (has_ssm_out_lora) {
+      LaunchLoopLoraAdd(lora->ssm_out, s_.gdn_out, out, 0, l.ssm_out.rows,
+                        s_.loop_rank, n_tokens, stream_);
+    }
+    return true;
   }
-  return Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg);
+  if (!Dense(l.ssm_out, s_.gdn_out, out, n_tokens, error_msg)) {
+    return false;
+  }
+  if (has_ssm_out_lora) {
+    LaunchLoopLoraAdd(lora->ssm_out, s_.gdn_out, out, 0, l.ssm_out.rows,
+                      s_.loop_rank, n_tokens, stream_);
+  }
+  return true;
 }
 
 bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
@@ -1160,10 +1202,13 @@ bool Executor::DefaultAttention(
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
+  const auto* lora = active_lora_;
+  const bool has_qkv_lora = lora != nullptr && lora->any_attn_qkv();
+  const bool has_o_lora = lora != nullptr && !lora->attn_out.empty();
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
-        !projections_ready && WidePrefill(n_tokens) &&
+        !has_qkv_lora && !projections_ready && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == (2 * c.num_heads + 4) * 256 &&
         l.attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
@@ -1183,6 +1228,15 @@ bool Executor::DefaultAttention(
       if (!projections_ready &&
           !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
         return false;
+      }
+      if (!projections_ready && has_qkv_lora) {
+        const std::uint32_t qg_dim = 2 * c.AttentionQDim();
+        LaunchLoopLoraAdd(lora->attn_q, x, s_.qg, 0, l.attn_qkv.rows,
+                          s_.loop_rank, n_tokens, stream_);
+        LaunchLoopLoraAdd(lora->attn_k, x, s_.qg, qg_dim, l.attn_qkv.rows,
+                          s_.loop_rank, n_tokens, stream_);
+        LaunchLoopLoraAdd(lora->attn_v, x, s_.qg, qg_dim + kv_row,
+                          l.attn_qkv.rows, s_.loop_rank, n_tokens, stream_);
       }
       prepared = PrepareAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
@@ -1213,6 +1267,14 @@ bool Executor::DefaultAttention(
          !Dense(l.attn_k, xq, s_.k, error_msg) ||
          !Dense(l.attn_v, xq, s_.v, error_msg))) {
       return false;
+    }
+    if (!projections_ready && has_qkv_lora) {
+      LaunchLoopLoraAdd(lora->attn_q, x, s_.qg, 0, 2 * c.AttentionQDim(),
+                        s_.loop_rank, n_tokens, stream_);
+      LaunchLoopLoraAdd(lora->attn_k, x, s_.k, 0, kv_row, s_.loop_rank,
+                        n_tokens, stream_);
+      LaunchLoopLoraAdd(lora->attn_v, x, s_.v, 0, kv_row, s_.loop_rank,
+                        n_tokens, stream_);
     }
     UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
@@ -1386,12 +1448,26 @@ bool Executor::DefaultAttention(
       }
       first = std::max(first, end);
     }
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    if (!project_output)
+      return true;
+    if (!Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg))
+      return false;
+    if (has_o_lora) {
+      LaunchLoopLoraAdd(lora->attn_out, s_.ctx, out, 0, l.attn_out.rows,
+                        s_.loop_rank, n_tokens, stream_);
+    }
+    return true;
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    if (!project_output)
+      return true;
+    if (!Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg))
+      return false;
+    if (has_o_lora) {
+      LaunchLoopLoraAdd(lora->attn_out, s_.ctx, out, 0, l.attn_out.rows,
+                        s_.loop_rank, n_tokens, stream_);
+    }
+    return true;
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -1406,14 +1482,23 @@ bool Executor::DefaultAttention(
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
-  if (project_output && split && l.attn_out.type == GgmlType::kQ8_0 &&
-      l.attn_out.cols == q_dim && UnpaddedQ8(q_dim) &&
+  if (!has_o_lora && project_output && split &&
+      l.attn_out.type == GgmlType::kQ8_0 && l.attn_out.cols == q_dim &&
+      UnpaddedQ8(q_dim) &&
       SigmoidMulQ8_1(s_.ctx, s_.attn_gate, ctx_count, s_.ctx_q8_1, stream_)) {
     return Dense(l.attn_out, Q8Input{s_.ctx, s_.ctx_q8_1, n_tokens, q_dim}, out,
                  error_msg);
   }
   SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
-  return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+  if (!project_output)
+    return true;
+  if (!Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg))
+    return false;
+  if (has_o_lora) {
+    LaunchLoopLoraAdd(lora->attn_out, s_.ctx, out, 0, l.attn_out.rows,
+                      s_.loop_rank, n_tokens, stream_);
+  }
+  return true;
 }
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
@@ -1421,11 +1506,14 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                    bool last_only) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
+  const auto* lora = active_lora_;
+  const bool has_router_lora = lora != nullptr && !lora->mlp_gate.empty();
+  const bool has_shexp_lora = lora != nullptr && lora->any_shexp();
   // Router logits and the shared-expert gate come out of one GEMM.
   // A decode pass projects and selects in one launch (see RouterFusedKernel).
   const bool fused =
-      l.router.format_state == nullptr && !MatrixRows(n_tokens) &&
-      l.router.rows == c.num_experts + 1 &&
+      !has_router_lora && l.router.format_state == nullptr &&
+      !MatrixRows(n_tokens) && l.router.rows == c.num_experts + 1 &&
       (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
        l.router.type == GgmlType::kBF16) &&
       RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
@@ -1434,6 +1522,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (!fused) {
     if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
       return false;
+    }
+    if (has_router_lora) {
+      LaunchLoopLoraAdd(lora->mlp_gate, x, s_.router, 0, c.num_experts + 1,
+                        s_.loop_rank, n_tokens, stream_);
     }
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
                c.num_experts, used, stream_);
@@ -1452,7 +1544,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     }
   }
   // Only the Q8_0 shared expert overlaps (see DefaultMoeFfn).
-  const bool overlap = (ExpertMatrixRows(n_tokens) ||
+  const bool overlap = !has_shexp_lora &&
+                       (ExpertMatrixRows(n_tokens) ||
                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
                        !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
                        l.shexp_up.type == GgmlType::kQ8_0 &&
@@ -1485,6 +1578,25 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                                 std::uint32_t n_tokens,
                                 std::string* error_msg) const {
   shexp_half_ready_ = false;
+  const auto* lora = active_lora_;
+  if (lora != nullptr && lora->any_shexp()) {
+    if (!Dense(l.shexp_gate, x, s_.shexp_up, n_tokens, error_msg) ||
+        !Dense(l.shexp_up, x, s_.shexp_gate, n_tokens, error_msg)) {
+      return false;
+    }
+    LaunchLoopLoraAdd(lora->shexp_gate, x, s_.shexp_up, 0, l.shexp_gate.rows,
+                      s_.loop_rank, n_tokens, stream_);
+    LaunchLoopLoraAdd(lora->shexp_up, x, s_.shexp_gate, 0, l.shexp_up.rows,
+                      s_.loop_rank, n_tokens, stream_);
+    Swiglu(s_.shexp_up, s_.shexp_gate,
+           static_cast<std::size_t>(n_tokens) * l.shexp_up.rows, stream_);
+    if (!Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg)) {
+      return false;
+    }
+    LaunchLoopLoraAdd(lora->shexp_down, s_.shexp_up, s_.shexp_out, 0,
+                      l.shexp_down.rows, s_.loop_rank, n_tokens, stream_);
+    return true;
+  }
   if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
                   &l.shexp_down, error_msg)) {
     return false;

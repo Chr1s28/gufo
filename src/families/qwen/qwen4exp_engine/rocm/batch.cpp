@@ -912,14 +912,35 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     return Moe(l, x, out, rows, error);
   const auto& c = config();
   const Scratch base = s_;
+  const auto* lora = active_lora_;
   if (!DenseBatch(l.router, x, base.router, rows, error))
     return false;
+  if (lora != nullptr && !lora->mlp_gate.empty()) {
+    LaunchLoopLoraAdd(lora->mlp_gate, x, base.router, 0, c.num_experts + 1,
+                      base.loop_rank, rows, stream_);
+  }
   RouterTopK(base.router, c.num_experts + 1, base.ids, base.weights, rows,
              c.num_experts, c.num_experts_used, stream_);
-  if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
-                       error) ||
-      !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+  if (lora != nullptr && lora->any_shexp()) {
+    if (!DenseBatch(l.shexp_gate, x, base.shexp_up, rows, error) ||
+        !DenseBatch(l.shexp_up, x, base.shexp_gate, rows, error))
+      return false;
+    LaunchLoopLoraAdd(lora->shexp_gate, x, base.shexp_up, 0, l.shexp_gate.rows,
+                      base.loop_rank, rows, stream_);
+    LaunchLoopLoraAdd(lora->shexp_up, x, base.shexp_gate, 0, l.shexp_up.rows,
+                      base.loop_rank, rows, stream_);
+    Swiglu(base.shexp_up, base.shexp_gate,
+           static_cast<std::size_t>(rows) * l.shexp_up.rows, stream_);
+    if (!DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows, error))
+      return false;
+    LaunchLoopLoraAdd(lora->shexp_down, base.shexp_up, base.shexp_out, 0,
+                      l.shexp_down.rows, base.loop_rank, rows, stream_);
+  } else if (!GatedDenseBatch(l.shexp_up, l.shexp_gate, x, base.shexp_up, rows,
+                              error) ||
+             !DenseBatch(l.shexp_down, base.shexp_up, base.shexp_out, rows,
+                         error)) {
     return false;
+  }
   if (l.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
       l.ffn_up_exps.type == core::GgmlType::kQ4_K) {
     const bool reuse_q8 =
@@ -1142,7 +1163,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   }
   if (batch_gdn) {
     const std::size_t bytes =
-        std::size_t{c.num_layers} * kBatchSessions * sizeof(GdnBatchItem);
+        std::size_t{num_visits()} * kBatchSessions * sizeof(GdnBatchItem);
     if ((batch_gdn_host_ == nullptr &&
          !Check(host_allocations_.Allocate(&batch_gdn_host_, bytes,
                                            hipHostMallocMapped),
@@ -1239,10 +1260,49 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           c.hc_count, stream_);
     }
     const auto& layers = model_->layers();
+    const LoopSchedule sched = loop_schedule();
+    const bool looped = sched.Active() && options_.loop_adapter != nullptr;
+    const std::uint32_t visits = sched.NumVisits(c.num_layers);
+    const std::size_t res_bytes =
+        static_cast<std::size_t>(rows) * c.HcDim() * sizeof(float);
     bool normed = false;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    struct LoraGuard {
+      const Executor* self;
+      ~LoraGuard() { self->active_lora_ = nullptr; }
+    } lora_guard{this};
+    for (std::uint32_t v = 0; v < visits; ++v) {
       if (!AnyActive(items))
         return true;
+      const std::uint32_t il = sched.PhysOfVisit(v);
+      const std::uint32_t pass = sched.PassOfVisit(v);
+      active_lora_ =
+          looped ? options_.loop_adapter->FindLora(pass, il) : nullptr;
+      if (looped) {
+        if (v == sched.core_start) {
+          if (!Check(hipMemcpyAsync(base.loop_anchor, base.res, res_bytes,
+                                    hipMemcpyDeviceToDevice, stream_),
+                     error))
+            return false;
+        } else if (sched.IsCoreEntry(v) && pass >= 1) {
+          LaunchLoopWorkspaceEntry(
+              *options_.loop_adapter, pass, base.loop_anchor, base.loop_prev,
+              base.res, base.loop_cat, base.loop_shat, base.loop_rank,
+              base.loop_delta, base.loop_rmsa, rows, stream_);
+          DropReadyQ8();
+          normed = false;
+        }
+        if (pass >= 1) {
+          if (const auto* mixer = options_.loop_adapter->FindMixer(il);
+              mixer != nullptr) {
+            LaunchLoopCrossPassMixer(*options_.loop_adapter, *mixer, pass,
+                                     base.res, base.loop_prev, base.res,
+                                     base.loop_cat, base.loop_rank,
+                                     base.loop_delta, rows, stream_);
+            DropReadyQ8();
+            normed = false;
+          }
+        }
+      }
       const auto& l = layers[il];
       if (c.IsPleLayer(il) && !WaitPle(error))
         return false;
@@ -1292,9 +1352,45 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         error)) {
           return false;
         }
+        if (active_lora_ != nullptr) {
+          if (active_lora_->any_ssm_in()) {
+            if (!l.ssm_in.empty()) {
+              LaunchLoopLoraAdd(active_lora_->ssm_qkv, base.mixed, base.qkvz, 0,
+                                l.ssm_in.rows, base.loop_rank, rows, stream_);
+              LaunchLoopLoraAdd(active_lora_->ssm_z, base.mixed, base.qkvz,
+                                c.SsmConvChannels(), l.ssm_in.rows,
+                                base.loop_rank, rows, stream_);
+            } else {
+              LaunchLoopLoraAdd(active_lora_->ssm_qkv, base.mixed, base.qkv, 0,
+                                c.SsmConvChannels(), base.loop_rank, rows,
+                                stream_);
+              LaunchLoopLoraAdd(active_lora_->ssm_z, base.mixed, base.z, 0,
+                                c.SsmValueDim(), base.loop_rank, rows, stream_);
+            }
+          }
+          if (active_lora_->any_ssm_ab()) {
+            LaunchLoopLoraAdd(active_lora_->ssm_a, base.mixed, base.alpha_beta,
+                              0, l.ssm_alpha_beta.rows, base.loop_rank, rows,
+                              stream_);
+            LaunchLoopLoraAdd(active_lora_->ssm_b, base.mixed, base.alpha_beta,
+                              c.ssm_num_v_heads, l.ssm_alpha_beta.rows,
+                              base.loop_rank, rows, stream_);
+          }
+        }
       } else if (!l.attn_qkv.empty()) {
         if (!DenseBatch(l.attn_qkv, base.mixed, base.qg, rows, error)) {
           return false;
+        }
+        if (active_lora_ != nullptr && active_lora_->any_attn_qkv()) {
+          const std::uint32_t qg_dim = 2 * c.AttentionQDim();
+          const std::uint32_t kv_row = c.AttentionKvDim();
+          LaunchLoopLoraAdd(active_lora_->attn_q, base.mixed, base.qg, 0,
+                            l.attn_qkv.rows, base.loop_rank, rows, stream_);
+          LaunchLoopLoraAdd(active_lora_->attn_k, base.mixed, base.qg, qg_dim,
+                            l.attn_qkv.rows, base.loop_rank, rows, stream_);
+          LaunchLoopLoraAdd(active_lora_->attn_v, base.mixed, base.qg,
+                            qg_dim + kv_row, l.attn_qkv.rows, base.loop_rank,
+                            rows, stream_);
         }
       } else {
         // Separate Q/gate has a shorter row stride than the stacked buffer.
@@ -1303,6 +1399,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             !DenseBatch(l.attn_k, base.mixed, base.k, rows, error) ||
             !DenseBatch(l.attn_v, base.mixed, base.v, rows, error)) {
           return false;
+        }
+        if (active_lora_ != nullptr && active_lora_->any_attn_qkv()) {
+          const std::uint32_t kv_row = c.AttentionKvDim();
+          LaunchLoopLoraAdd(active_lora_->attn_q, base.mixed, base.qg, 0,
+                            2 * c.AttentionQDim(), base.loop_rank, rows,
+                            stream_);
+          LaunchLoopLoraAdd(active_lora_->attn_k, base.mixed, base.k, 0, kv_row,
+                            base.loop_rank, rows, stream_);
+          LaunchLoopLoraAdd(active_lora_->attn_v, base.mixed, base.v, 0, kv_row,
+                            base.loop_rank, rows, stream_);
         }
       }
       std::uint32_t gdn_active = 0;
@@ -1335,22 +1441,22 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                           sizeof(float);
           for (std::size_t s = 0; s < segs.size(); ++s) {
             UseScratch(RowScratch(base, segs[s].offset));
-            auto state = session.linear_[il];
+            auto state = session.linear_[v];
             if (s != 0) {
               // Keep the segment's starting state for a rollback that keeps
               // every row before it; its own rows snapshot the later ones.
               auto& seg = wide_segments_[s - 1];
-              if (!Check(hipMemcpyAsync(seg.conv_start[il], state.conv_state,
+              if (!Check(hipMemcpyAsync(seg.conv_start[v], state.conv_state,
                                         conv_bytes, hipMemcpyDeviceToDevice,
                                         stream_),
                          error) ||
-                  !Check(hipMemcpyAsync(seg.state_start[il], state.state,
+                  !Check(hipMemcpyAsync(seg.state_start[v], state.state,
                                         state_bytes, hipMemcpyDeviceToDevice,
                                         stream_),
                          error))
                 return false;
-              state.conv_snapshots = seg.conv[il];
-              state.state_snapshots = seg.state[il];
+              state.conv_snapshots = seg.conv[v];
+              state.state_snapshots = seg.state[v];
             }
             if (!LinearAttention(l, state, s_.mixed, s_.block_out,
                                  segs[s].count, true, error, true, false))
@@ -1358,8 +1464,8 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           }
         } else if (l.linear) {
           if (batch_gdn) {
-            const auto& state = session.linear_[il];
-            batch_gdn_host_[il * kBatchSessions + i] = {
+            const auto& state = session.linear_[v];
+            batch_gdn_host_[v * kBatchSessions + i] = {
                 l.ssm_in.empty() ? view.qkv : view.qkvz,
                 l.ssm_in.empty() ? view.z : view.qkvz + c.SsmConvChannels(),
                 view.alpha_beta, state.conv_state,
@@ -1377,7 +1483,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                     : nullptr,
                 chains[i]};
             gdn_active |= 1U << i;
-          } else if (!LinearAttention(l, session.linear_[il], s_.mixed,
+          } else if (!LinearAttention(l, session.linear_[v], s_.mixed,
                                       s_.block_out, n, item.speculative, error,
                                       true, false)) {
             return false;
@@ -1393,7 +1499,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             const auto pool = seg.sparse && seg.complete > seg.blocks
                                   ? seg.complete - seg.blocks
                                   : 0;
-            if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
+            if (!Attention(l, session.attention_[v], s_.mixed, s_.block_out,
                            seg.count, seg.position, seg.first_block, seg.start,
                            pool, session.max_context_, seg.sparse, error, false,
                            true, false))
@@ -1404,7 +1510,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                                 ? complete[i] - session.blocks_
                                 : 0;
           UseYarn(session);
-          if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
+          if (!Attention(l, session.attention_[v], s_.mixed, s_.block_out, n,
                          &session.control_->position, &session.control_->blocks,
                          session.position_, pool, session.max_context_,
                          sparse[i], error, false, true, false)) {
@@ -1413,7 +1519,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         }
       }
       if (l.linear && batch_gdn && gdn_active != 0) {
-        const auto offset = il * kBatchSessions;
+        const auto offset = v * kBatchSessions;
         if (!GatedDeltaNetBatch(
                 batch_gdn_ + offset, items.size(), max_tokens, gdn_active,
                 l.ssm_in.empty() ? c.SsmConvChannels() : l.ssm_in.rows,
@@ -1428,6 +1534,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                       l.linear ? base.gdn_out : base.ctx, base.block_out, rows,
                       error)) {
         return false;
+      }
+      if (active_lora_ != nullptr) {
+        if (l.linear && !active_lora_->ssm_out.empty()) {
+          LaunchLoopLoraAdd(active_lora_->ssm_out, base.gdn_out, base.block_out,
+                            0, l.ssm_out.rows, base.loop_rank, rows, stream_);
+        } else if (!l.linear && !active_lora_->attn_out.empty()) {
+          LaunchLoopLoraAdd(active_lora_->attn_out, base.ctx, base.block_out, 0,
+                            l.attn_out.rows, base.loop_rank, rows, stream_);
+        }
       }
       // This immediate combine/mix pair has no intervening residual reader.
       // Reuse the scalar route's existing exact fused decode implementation;
@@ -1448,13 +1563,29 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       }
       if (!MoeBatch(l, base.mixed, base.block_out, rows, error))
         return false;
-      const float* next_norm =
-          il + 1 < c.num_layers
-              ? (c.IsPleLayer(il + 1) ? nullptr
-                                      : layers[il + 1].hc_attn.norm.f32())
-              : model_->hc_head().norm.f32();
+      const std::uint32_t next_il =
+          v + 1 < visits ? sched.PhysOfVisit(v + 1) : 0u;
+      const bool loop_hook_after =
+          looped &&
+          (sched.IsCoreExit(v) ||
+           (v + 1 < visits &&
+            (v + 1 == sched.core_start ||
+             (sched.IsCoreEntry(v + 1) && sched.PassOfVisit(v + 1) >= 1) ||
+             (sched.PassOfVisit(v + 1) >= 1 &&
+              options_.loop_adapter->HasMixer(next_il)))));
+      const float* next_norm = v + 1 < visits
+                                   ? (loop_hook_after || c.IsPleLayer(next_il)
+                                          ? nullptr
+                                          : layers[next_il].hc_attn.norm.f32())
+                                   : model_->hc_head().norm.f32();
       UseScratch(base);
       CombineBatch(base.res, next_norm, rows);
+      if (looped && sched.IsCoreExit(v) && pass + 1 < sched.passes) {
+        if (!Check(hipMemcpyAsync(base.loop_prev, base.res, res_bytes,
+                                  hipMemcpyDeviceToDevice, stream_),
+                   error))
+          return false;
+      }
       normed = next_norm != nullptr;
     }
     for (std::size_t i = 0; i < items.size(); ++i) {

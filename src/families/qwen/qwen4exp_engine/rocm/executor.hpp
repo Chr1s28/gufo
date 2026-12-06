@@ -25,11 +25,13 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
+#include "src/families/qwen/qwen4exp_engine/loop_schedule.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_kernels/qwen4exp_ops.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -355,6 +357,9 @@ public:
     /// (DflashFeatures) at the inputs of these layers (the completed outputs
     /// of layers 5, 15, 25, 35 and 45); all zero: none.
     std::array<std::uint32_t, 5> dflash2_layers{};
+    /// Optional recurrent-depth loop adapter (loop_adapter.hpp). Must outlive
+    /// the executor.
+    const DeviceLoopAdapter* loop_adapter{nullptr};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -1010,13 +1015,24 @@ private:
   mutable const GdnChainWords* gdn_chain_{nullptr};
   mutable const RollbackRows* gdn_table_{nullptr};
   mutable const Session::LinearState* gdn_layers_{nullptr};
+  [[nodiscard]] LoopSchedule loop_schedule() const noexcept {
+    return options_.loop_adapter != nullptr ? options_.loop_adapter->schedule()
+                                            : LoopSchedule{};
+  }
+  [[nodiscard]] std::uint32_t num_visits() const noexcept {
+    return loop_schedule().NumVisits(config().num_layers);
+  }
+  [[nodiscard]] std::uint32_t phys_of_visit(std::uint32_t v) const noexcept {
+    return loop_schedule().PhysOfVisit(v);
+  }
+
   /// The GdnPending of layer state `s` of the Forward in progress (none
   /// outside one).
   [[nodiscard]] GdnPending PendingFor(const Session::LinearState& s) const {
     if (gdn_keep_ == nullptr)
       return {};
     const auto il = static_cast<std::size_t>(&s - gdn_layers_);
-    return {gdn_keep_, gdn_table_ + il, gdn_table_ + config().num_layers + il,
+    return {gdn_keep_, gdn_table_ + il, gdn_table_ + num_visits() + il,
             gdn_chain_, gdn_chain_ != nullptr ? s.ring : nullptr};
   }
   [[nodiscard]] bool UploadRollbackTable(Session& session,
@@ -1064,6 +1080,9 @@ private:
   mutable bool side_pending_{false};  ///< side_done_ not yet waited on
   /// The weights the kernel after the next fused decode mixer reads.
   mutable const DeviceTensor* mix_next_{nullptr};
+  /// Active per-layer Core/Coda LoRA weights during a looped pass (nullptr at
+  /// T=1 or on non-adapted layers).
+  mutable const DeviceLoopAdapter::LayerLora* active_lora_{nullptr};
   /// Decode weight prefetch (Prefetch): a read-only side stream that warms
   /// the last-level cache with the weights a later kernel of the pass reads,
   /// while short latency-bound kernels leave DRAM idle.
@@ -1188,6 +1207,14 @@ private:
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
+    // loop adapter (carved only when loop_schedule().Active())
+    float* loop_anchor;
+    float* loop_prev;
+    float* loop_cat;
+    float* loop_shat;
+    float* loop_rank;
+    float* loop_delta;
+    float* loop_rmsa;
   };
   mutable Scratch s_{};
   /// Carves the buffers with a row per pass token for `rows` rows with

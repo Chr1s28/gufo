@@ -17,6 +17,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/loop_adapter.hpp"
 #include "src/families/qwen/qwen4exp_engine/stages.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -270,6 +271,21 @@ std::shared_ptr<Model> Model::Load(
     if (!m->dflash_)
       return nullptr;
   }
+  if (!options.loop_adapter_path.empty()) {
+    const std::uint32_t passes =
+        options.loop_passes == 0 ? 1u : options.loop_passes;
+    if (passes < 1 || passes > 8) {
+      AssignError(error_msg, "--loop-passes must be in 1..8");
+      return nullptr;
+    }
+    m->loop_adapter_ = rocm::DeviceLoopAdapter::Load(options.loop_adapter_path,
+                                                     passes, c, error_msg);
+    if (!m->loop_adapter_)
+      return nullptr;
+  } else if (options.loop_passes > 1) {
+    AssignError(error_msg, "--loop-passes > 1 requires --loop-adapter");
+    return nullptr;
+  }
   rocm::Executor::Options exec;
   exec.max_batch = std::min(kWidePrefillChunkTokens + kPrefillTailTokens,
                             options.max_context);
@@ -284,6 +300,7 @@ std::shared_ptr<Model> Model::Load(
   exec.stages = m->stages_.get();
   if (m->dflash_)
     exec.dflash2_layers = Dflash2::TargetLayers();
+  exec.loop_adapter = m->loop_adapter_.get();
   exec.ops = options.ops;
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
@@ -291,6 +308,19 @@ std::shared_ptr<Model> Model::Load(
     return nullptr;
   }
   return m;
+}
+
+LoopSchedule Model::GetLoopSchedule() const noexcept {
+  return loop_adapter_ ? loop_adapter_->schedule() : LoopSchedule{};
+}
+
+std::uint32_t Model::LoopPasses() const noexcept {
+  return loop_adapter_ ? loop_adapter_->schedule().passes : 1u;
+}
+
+std::string_view Model::LoopAdapterSha256() const noexcept {
+  return loop_adapter_ ? std::string_view(loop_adapter_->sha256())
+                       : std::string_view{};
 }
 
 std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,

@@ -1149,6 +1149,17 @@ bool Executor::CarveRowScratch(
     s.mtp_eproj = s.qkvz;
     s.mtp_res = s.res;
   }
+  if (options_.loop_adapter != nullptr && loop_schedule().Active()) {
+    const std::size_t hc_dim = c.HcDim();
+    const std::size_t rank = options_.loop_adapter->rank();
+    s.loop_anchor = f32(T * hc_dim);
+    s.loop_prev = f32(T * hc_dim);
+    s.loop_cat = f32(2 * T * hc_dim);
+    s.loop_shat = f32(T * hc_dim);
+    s.loop_rank = f32(T * rank);
+    s.loop_delta = f32(T * hc_dim);
+    s.loop_rmsa = f32(T * c.hc_count);
+  }
   return ok;
 }
 
@@ -1265,8 +1276,9 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   // rows. Afterwards only an incomplete block precedes the current batch.
   // Completed block keys remain in block_k; their raw rows are dead.
   s->index_capacity_ = IndexerCapacity(c, options_.max_batch, max_context);
-  s->linear_.resize(c.num_layers);
-  s->attention_.resize(c.num_layers);
+  const std::uint32_t visits = num_visits();
+  s->linear_.resize(visits);
+  s->attention_.resize(visits);
   // K/V keeps a fixed address for the whole context, backed by pages as
   // positions are written (EnsureKv); the account charges them to the
   // shared state budget (#715), and its margin covers the tile EnsureKv
@@ -1279,14 +1291,14 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   const auto& state = *s->state_;
   s->account_ = state.account();
   s->allocated_bytes_ = state.allocated_bytes();
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    const auto& ids = layout.layers[il];
-    if (c.IsLinearLayer(il)) {
-      auto& l = s->linear_[il];
+  for (std::uint32_t v = 0; v < visits; ++v) {
+    const auto& ids = layout.layers[v];
+    if (c.IsLinearLayer(phys_of_visit(v))) {
+      auto& l = s->linear_[v];
       l.conv_state = state.data<float>(ids.conv);
       l.state = state.data<float>(ids.state);
     } else {
-      auto& at = s->attention_[il];
+      auto& at = s->attention_[v];
       at.k_cache = state.data<__half>(ids.k);
       at.v_cache = state.data<__half>(ids.v);
       at.index_k = state.data<float>(ids.index_k);
@@ -1430,8 +1442,8 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
   const auto& c = config();
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
-  const std::size_t linear =
-      c.num_layers - c.num_layers / c.full_attention_interval;
+  const std::uint32_t visits = num_visits();
+  const std::size_t linear = loop_schedule().LinearVisits(c);
   const std::size_t ple =
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   session.rollback_allocations_.reserve(depth);
@@ -1447,12 +1459,12 @@ bool Executor::EnsureRollback(Session& session, std::uint32_t depth,
     session.rollback_allocations_.push_back(allocation);
     session.rollback_bytes_ += bytes;
     auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
+    for (std::uint32_t v = 0; v < visits; ++v) {
+      if (!c.IsLinearLayer(phys_of_visit(v)))
         continue;
-      session.linear_[il].conv_snapshots.rows[row] = next;
+      session.linear_[v].conv_snapshots.rows[row] = next;
       next += conv;
-      session.linear_[il].state_snapshots.rows[row] = next;
+      session.linear_[v].state_snapshots.rows[row] = next;
       next += state;
     }
     if (ple != 0) {
@@ -1489,17 +1501,17 @@ bool Executor::UploadRollbackTable(Session& session,
                                    std::string* error_msg) const {
   // The rows' addresses for GdnPending, which captured graphs read at run
   // time: a graph recorded before these rows existed still finds them.
-  const auto& c = config();
+  const std::uint32_t visits = num_visits();
   if (session.rollback_table_ == nullptr &&
-      !Check(hip::AllocateDevice(
-                 &session.rollback_table_,
-                 2 * std::size_t{c.num_layers} * sizeof(RollbackRows)),
-             "rollback table", error_msg))
+      !Check(
+          hip::AllocateDevice(&session.rollback_table_,
+                              2 * std::size_t{visits} * sizeof(RollbackRows)),
+          "rollback table", error_msg))
     return false;
-  std::vector<RollbackRows> table(2 * std::size_t{c.num_layers});
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    table[il] = session.linear_[il].state_snapshots;
-    table[c.num_layers + il] = session.linear_[il].conv_snapshots;
+  std::vector<RollbackRows> table(2 * std::size_t{visits});
+  for (std::uint32_t v = 0; v < visits; ++v) {
+    table[v] = session.linear_[v].state_snapshots;
+    table[visits + v] = session.linear_[v].conv_snapshots;
   }
   return Check(hipMemcpyAsync(session.rollback_table_, table.data(),
                               table.size() * sizeof(RollbackRows),
@@ -1518,9 +1530,10 @@ std::size_t Executor::WideSegmentFloats() const {
       c.ple_layer >= 0 ? std::size_t{c.PleConvHistory()} * c.HcDim() : 0;
   constexpr std::uint32_t kRows =
       static_cast<std::uint32_t>(sizeof(RollbackRows::rows) / sizeof(float*));
+  const std::uint32_t visits = num_visits();
   std::size_t floats = ple * (kRows + 1);
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (!c.IsLinearLayer(il))
+  for (std::uint32_t v = 0; v < visits; ++v) {
+    if (!c.IsLinearLayer(phys_of_visit(v)))
       continue;
     floats += conv * (kRows + 1) + full;
     for (std::uint32_t row = 0; row < kRows; ++row)
@@ -1553,23 +1566,24 @@ bool Executor::EnsureWideSegments(std::uint32_t segments,
                "wide rollback allocation", error_msg))
       return false;
     wide_allocations_.push_back(allocation);
+    const std::uint32_t visits = num_visits();
     WideSegment seg;
-    seg.conv.resize(c.num_layers);
-    seg.state.resize(c.num_layers);
-    seg.conv_start.resize(c.num_layers, nullptr);
-    seg.state_start.resize(c.num_layers, nullptr);
+    seg.conv.resize(visits);
+    seg.state.resize(visits);
+    seg.conv_start.resize(visits, nullptr);
+    seg.state_start.resize(visits, nullptr);
     auto* next = allocation;
-    for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-      if (!c.IsLinearLayer(il))
+    for (std::uint32_t v = 0; v < visits; ++v) {
+      if (!c.IsLinearLayer(phys_of_visit(v)))
         continue;
-      seg.conv_start[il] = next;
+      seg.conv_start[v] = next;
       next += conv;
-      seg.state_start[il] = next;
+      seg.state_start[v] = next;
       next += full;
       for (std::uint32_t row = 0; row < kRows; ++row) {
-        seg.conv[il].rows[row] = next;
+        seg.conv[v].rows[row] = next;
         next += conv;
-        seg.state[il].rows[row] = next;
+        seg.state[v].rows[row] = next;
         next += GdnRollbackRowFloats(row, c.ssm_num_k_heads, c.ssm_num_v_heads,
                                      c.ssm_head_dim);
       }
@@ -1658,10 +1672,11 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     ids.block_k = state.Whole(pooled);
     return ids;
   };
-  layout.layers.resize(c.num_layers);
-  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    auto& ids = layout.layers[il];
-    if (c.IsLinearLayer(il)) {
+  const std::uint32_t visits = num_visits();
+  layout.layers.resize(visits);
+  for (std::uint32_t v = 0; v < visits; ++v) {
+    auto& ids = layout.layers[v];
+    if (c.IsLinearLayer(phys_of_visit(v))) {
       ids.conv = state.Fixed(std::size_t{c.ssm_conv_kernel - 1} *
                              c.SsmConvChannels() * sizeof(float));
       ids.state = state.Fixed(std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim *
@@ -1699,8 +1714,7 @@ std::size_t Executor::RollbackBytes(std::uint32_t depth) const noexcept {
   if (depth == 0)
     return 0;
   const auto& c = config();
-  const std::size_t attention = c.num_layers / c.full_attention_interval;
-  const std::size_t linear = c.num_layers - attention;
+  const std::size_t linear = loop_schedule().LinearVisits(c);
   const std::size_t conv =
       std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const std::size_t state =
@@ -1739,7 +1753,7 @@ std::size_t Executor::DeferredScratchBytes() const {
                                 std::min(8U, options_.max_logit_rows) *
                                 c.vocab_size * sizeof(float)
                           : 0;
-  const auto linear = c.num_layers - c.num_layers / c.full_attention_interval;
+  const auto linear = loop_schedule().LinearVisits(c);
   const auto conv = std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels();
   const auto state =
       std::size_t{c.ssm_num_v_heads} * c.ssm_head_dim * c.ssm_head_dim;

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "gufo/ext/crypto.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/text.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/bench_yarn.hpp"
@@ -204,6 +205,20 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
     std::cerr << "Unsupported " << name << " chat template: " << error << '\n';
     return nullptr;
   }
+  std::string loop_adapter_path;
+  if (const auto* p = ext::FindOption<std::string>(opt.provider_options,
+                                                   "--loop-adapter")) {
+    loop_adapter_path = *p;
+  }
+  std::uint32_t loop_passes = 1;
+  if (const auto* lp = ext::FindOption<std::int64_t>(opt.provider_options,
+                                                     "--loop-passes")) {
+    if (*lp < 1 || *lp > 8) {
+      std::cerr << name << ": --loop-passes must be in 1..8\n";
+      return nullptr;
+    }
+    loop_passes = static_cast<std::uint32_t>(*lp);
+  }
   auto model = models::qwen4exp::Model::Load(
       opt.model_path,
       {.max_context = kDefaultContext,
@@ -215,6 +230,8 @@ std::shared_ptr<models::qwen4exp::Model> LoadQwen4expModel(
            opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path,
+       .loop_adapter_path = loop_adapter_path,
+       .loop_passes = loop_passes,
        .traits = &traits,
        .ops = &ops},
       &error);
@@ -360,6 +377,20 @@ int RunQwen4expBenchmarkImpl(
     return 1;
   }
 
+  std::string loop_adapter_path;
+  if (const auto* p = ext::FindOption<std::string>(options.provider_options,
+                                                   "--loop-adapter")) {
+    loop_adapter_path = *p;
+  }
+  std::uint32_t loop_passes = 1;
+  if (const auto* lp = ext::FindOption<std::int64_t>(options.provider_options,
+                                                     "--loop-passes")) {
+    if (*lp < 1 || *lp > 8) {
+      std::cerr << "Error: " << name << ": --loop-passes must be in 1..8\n";
+      return 1;
+    }
+    loop_passes = static_cast<std::uint32_t>(*lp);
+  }
   std::string error;
   auto model = qfn::Model::Load(
       options.model_path,
@@ -369,6 +400,8 @@ int RunQwen4expBenchmarkImpl(
           .dflash_model_path = dflash ? options.dflash_model_path : "",
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
           .rope_scaling = rope_scaling,
+          .loop_adapter_path = loop_adapter_path,
+          .loop_passes = loop_passes,
           .traits = &traits,
           .ops = &ops,
       },

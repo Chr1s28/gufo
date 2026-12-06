@@ -21,6 +21,7 @@
 #include "gufo/ext/gguf_identity.hpp"
 #include "gufo/ext/host.hpp"
 #include "gufo/ext/host_budget.hpp"
+#include "gufo/ext/options.hpp"
 #include "gufo/ext/sha256.hpp"
 #include "src/families/qwen/control_tokens/control_tokens.hpp"
 #include "src/families/qwen/qwen4exp_engine/continuation_adapter.hpp"
@@ -291,11 +292,13 @@ public:
           use_mtp_ ? mtp_fingerprint : std::string{}, use_mtp_, max_context_,
           max_draft_tokens_, model_->DecodeConcurrency(),
           models::qwen4exp::RopePositionPolicy(model_->config().rope_scaling),
-          artifact_scheme, draft_scheme);
+          artifact_scheme, draft_scheme, model_->LoopAdapterSha256(),
+          model_->LoopPasses());
     } else {
       component_identity_ = Qwen4expProcessIdentity(
           model_.get(), max_context_, use_mtp_, max_draft_tokens_,
-          model_->DecodeConcurrency());
+          model_->DecodeConcurrency(), model_->LoopAdapterSha256(),
+          model_->LoopPasses());
     }
   }
 
@@ -905,6 +908,21 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           " MTP decoding requires --mtp-model or a GGUF with its MTP block";
     return nullptr;
   }
+  std::string loop_adapter_path;
+  if (const auto* p = ext::FindOption<std::string>(options.provider_options,
+                                                   "--loop-adapter")) {
+    loop_adapter_path = *p;
+  }
+  std::uint32_t loop_passes = 1;
+  if (const auto* lp = ext::FindOption<std::int64_t>(options.provider_options,
+                                                     "--loop-passes")) {
+    if (*lp < 1 || *lp > 8) {
+      if (error)
+        *error = "--loop-passes must be in 1..8";
+      return nullptr;
+    }
+    loop_passes = static_cast<std::uint32_t>(*lp);
+  }
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
@@ -917,6 +935,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           .decode_concurrency =
               DecodeConcurrencyForSessions(options.session_count),
           .rope_scaling = rope_scaling,
+          .loop_adapter_path = loop_adapter_path,
+          .loop_passes = loop_passes,
           .traits = &traits,
           .ops = &ops,
       },

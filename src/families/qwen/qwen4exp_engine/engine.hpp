@@ -17,6 +17,7 @@
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/loop_schedule.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -43,6 +44,7 @@ class ContinuationAdapter;
 class ContinuationHooks;
 namespace rocm {
 class DeviceModel;
+class DeviceLoopAdapter;
 class Executor;
 class Session;
 class SnapshotState;
@@ -72,6 +74,10 @@ struct ModelOptions {
   /// artifact's own setting, which is always off: no GGUF metadata key sets
   /// it today.
   std::optional<RopeScaling> rope_scaling{};
+  /// Optional recurrent-depth loop adapter path (directory or .safetensors).
+  std::string loop_adapter_path;
+  /// Recurrent core passes when `loop_adapter_path` is set (1..8).
+  std::uint32_t loop_passes = 1;
   /// The model this engine runs (required): its geometry, names and the
   /// shared defaults it overrides (model_traits.hpp). Outlives the Model.
   const ModelTraits* traits = nullptr;
@@ -183,6 +189,9 @@ public:
       const noexcept {
     return vision_;
   }
+  [[nodiscard]] LoopSchedule GetLoopSchedule() const noexcept;
+  [[nodiscard]] std::uint32_t LoopPasses() const noexcept;
+  [[nodiscard]] std::string_view LoopAdapterSha256() const noexcept;
 
 private:
   explicit Model(const ModelOptions& options);
@@ -200,6 +209,7 @@ private:
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
+  std::unique_ptr<rocm::DeviceLoopAdapter> loop_adapter_;
   std::unique_ptr<rocm::Executor> executor_;
   std::shared_ptr<qwen::vision::Encoder> vision_;
   MtpBatchController batch_policy_;

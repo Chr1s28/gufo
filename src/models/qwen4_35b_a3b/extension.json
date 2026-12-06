@@ -92,6 +92,34 @@
         "qwen4-35b-a3b-q4"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--loop-adapter",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "Path to recurrent-depth loop adapter directory or .safetensors file"
+    },
+    {
+      "name": "--loop-passes",
+      "type": "integer",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt",
+        "chat"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "Number of recurrent core passes (1..8) when --loop-adapter is loaded"
     }
   ],
   "targets": {

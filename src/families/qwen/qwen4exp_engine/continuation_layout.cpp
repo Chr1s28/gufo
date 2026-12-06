@@ -22,7 +22,8 @@ bool IsPool(ContinuationPart part) {
 ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
                                        std::uint32_t context,
                                        std::uint32_t kept_rows,
-                                       std::size_t draft_window_bytes)
+                                       std::size_t draft_window_bytes,
+                                       LoopSchedule loop)
     : context_(context), ratio_(c.compress_ratio), mtp_(mtp) {
   if (!context || context > c.MaxContextLength() || !ratio_ ||
       !c.full_attention_interval || !c.num_layers || !c.AttentionKvDim() ||
@@ -47,8 +48,9 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
   add(ContinuationPart::kTokens, sizeof(std::int32_t), 0);
   add(ContinuationPart::kLogits, 0, std::size_t{c.vocab_size} * sizeof(float));
   add(ContinuationPart::kMetadata, 0, kContinuationMetadataBytes);
-  for (std::uint32_t layer = 0; layer < c.num_layers; ++layer) {
-    if (c.IsLinearLayer(layer)) {
+  const std::uint32_t visits = loop.NumVisits(c.num_layers);
+  for (std::uint32_t layer = 0; layer < visits; ++layer) {
+    if (c.IsLinearLayer(loop.PhysOfVisit(layer))) {
       add(ContinuationPart::kConvolution, 0,
           std::size_t{c.ssm_conv_kernel - 1} * c.SsmConvChannels() *
               sizeof(float),

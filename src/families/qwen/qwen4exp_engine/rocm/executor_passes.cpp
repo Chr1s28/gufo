@@ -326,7 +326,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const auto body = [&] {
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
-                       first_layer, c.num_layers, error_msg, checkpoints,
+                       first_layer, num_visits(), error_msg, checkpoints,
                        graph);
   };
   // The prefix is already queued. Wait once before the suffix so recording
@@ -376,10 +376,10 @@ std::vector<std::uint32_t> Executor::LayerHookBoundaries(
   const std::uint32_t first =
       c.ple_layer >= 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
   std::vector<std::uint32_t> after;
+  const std::uint32_t visits = num_visits();
   for (std::size_t k = 1; k < groups; ++k) {
-    const auto layer =
-        static_cast<std::uint32_t>(k * c.num_layers / groups) - 1;
-    if (layer >= first && layer + 1 < c.num_layers &&
+    const auto layer = static_cast<std::uint32_t>(k * visits / groups) - 1;
+    if (layer >= first && layer + 1 < visits &&
         (after.empty() || after.back() != layer))
       after.push_back(layer);
   }
@@ -590,13 +590,50 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  c.hc_count, stream_);
   }
   const auto& layers = model_->layers();
+  const LoopSchedule sched = loop_schedule();
+  const bool looped = sched.Active() && options_.loop_adapter != nullptr;
+  const std::uint32_t visits = sched.NumVisits(c.num_layers);
+  const std::size_t res_bytes =
+      static_cast<std::size_t>(n) * c.HcDim() * sizeof(float);
   PassCheckpoints pass_rows;
   for (const auto* checkpoint : checkpoints)
     pass_rows.tokens[pass_rows.count++] = checkpoint->tokens;
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
-  for (std::uint32_t il = first_layer; il < end_layer; ++il) {
+  struct LoraGuard {
+    const Executor* self;
+    ~LoraGuard() { self->active_lora_ = nullptr; }
+  } lora_guard{this};
+  for (std::uint32_t v = first_layer; v < end_layer; ++v) {
     if (!session.CheckCancellation(error_msg))
       return false;
+    const std::uint32_t il = sched.PhysOfVisit(v);
+    const std::uint32_t pass = sched.PassOfVisit(v);
+    active_lora_ = looped ? options_.loop_adapter->FindLora(pass, il) : nullptr;
+    if (looped) {
+      if (v == sched.core_start) {
+        if (!Check(hipMemcpyAsync(s_.loop_anchor, s_.res, res_bytes,
+                                  hipMemcpyDeviceToDevice, stream_),
+                   "loop anchor copy", error_msg))
+          return false;
+      } else if (sched.IsCoreEntry(v) && pass >= 1) {
+        LaunchLoopWorkspaceEntry(*options_.loop_adapter, pass, s_.loop_anchor,
+                                 s_.loop_prev, s_.res, s_.loop_cat,
+                                 s_.loop_shat, s_.loop_rank, s_.loop_delta,
+                                 s_.loop_rmsa, n, stream_);
+        DropReadyQ8();
+        normed = false;
+      }
+      if (pass >= 1) {
+        if (const auto* mixer = options_.loop_adapter->FindMixer(il);
+            mixer != nullptr) {
+          LaunchLoopCrossPassMixer(*options_.loop_adapter, *mixer, pass, s_.res,
+                                   s_.loop_prev, s_.res, s_.loop_cat,
+                                   s_.loop_rank, s_.loop_delta, n, stream_);
+          DropReadyQ8();
+          normed = false;
+        }
+      }
+    }
     const DeviceLayer* view = &layers[il];
     if (prompt_layer_hook_ && prefill_phase &&
         !PromptLayer(il, n, &view, error_msg))
@@ -625,21 +662,21 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
-                                il + 1 == c.num_layers && n_logits == 1 &&
+                                v + 1 == visits && n_logits == 1 &&
                                 checkpoints.empty();
     if (l.linear) {
       GdnCheckpoint capture;
       for (const auto* checkpoint : checkpoints) {
-        capture.state[capture.count] = checkpoint->state->linear_[il].state;
+        capture.state[capture.count] = checkpoint->state->linear_[v].state;
         capture.history[capture.count] =
-            checkpoint->state->linear_[il].conv_state;
+            checkpoint->state->linear_[v].conv_state;
         capture.tokens[capture.count++] = checkpoint->tokens;
       }
-      if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
+      if (!LinearAttention(l, session.linear_[v], s_.mixed, s_.block_out, n,
                            speculative, error_msg, false, true, capture)) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
+    } else if (!Attention(l, session.attention_[v], s_.mixed, s_.block_out, n,
                           &session.control_->position,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
@@ -647,21 +684,31 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       return false;
     }
 
+    const std::uint32_t next_il =
+        v + 1 < visits ? sched.PhysOfVisit(v + 1) : 0u;
+    const bool loop_hook_after =
+        looped &&
+        (sched.IsCoreExit(v) ||
+         (v + 1 < visits &&
+          (v + 1 == sched.core_start ||
+           (sched.IsCoreEntry(v + 1) && sched.PassOfVisit(v + 1) >= 1) ||
+           (sched.PassOfVisit(v + 1) >= 1 &&
+            options_.loop_adapter->HasMixer(next_il)))));
     const float* next_norm =
-        il + 1 < c.num_layers
-            ? (c.IsPleLayer(il + 1) ? nullptr
-                                    : layers[il + 1].hc_attn.norm.f32())
+        v + 1 < visits && !loop_hook_after
+            ? (c.IsPleLayer(next_il) ? nullptr
+                                     : layers[next_il].hc_attn.norm.f32())
             : nullptr;
     const float* next_inject =
-        next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
+        next_norm != nullptr ? InjectWeights(layers[next_il].hc_attn) : nullptr;
     // Cache updates precede the FFN. Without MTP, only requested head rows
     // and each checkpoint's frontier row consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
     const auto needed = std::max(96U, n_logits);
-    const auto skipped = prefill_phase && !session.mtp_enabled_ &&
-                                 il + 1 == c.num_layers && n > needed
-                             ? (n - needed) / 128 * 128
-                             : 0U;
+    const auto skipped =
+        prefill_phase && !session.mtp_enabled_ && v + 1 == visits && n > needed
+            ? (n - needed) / 128 * 128
+            : 0U;
     const auto finish = [&](std::uint32_t rows) {
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
@@ -681,8 +728,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
-                      il + 1 < end_layer &&
-                      FusedMixer(layers[il + 1].hc_attn, rows);
+                      v + 1 < end_layer &&
+                      FusedMixer(layers[next_il].hc_attn, rows);
       const bool moe_ok =
           mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
       moe_defer_ok_ = false;
@@ -691,12 +738,13 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         return false;
       }
       // The next layer's attention mixer follows the MoE epilogue.
-      if (il + 1 < end_layer)
-        Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
+      if (v + 1 < end_layer)
+        Prefetch(rows, &layers[next_il].hc_attn.down, kPrefetchMixerBytes);
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
       Combine(s_.res, next_norm, rows, next_inject,
-              il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+              v + 1 < end_layer && !loop_hook_after ? &layers[next_il].hc_attn
+                                                    : nullptr);
       return true;
     };
     if (skipped != 0) {
@@ -738,16 +786,22 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     } else if (!finish(n)) {
       return false;
     }
+    if (looped && sched.IsCoreExit(v) && pass + 1 < sched.passes) {
+      if (!Check(hipMemcpyAsync(s_.loop_prev, s_.res, res_bytes,
+                                hipMemcpyDeviceToDevice, stream_),
+                 "loop exit copy", error_msg))
+        return false;
+    }
     normed = next_norm != nullptr;
     // A pass whose n-gram rows were not prefetched (a prompt's first) waits
     // for the table read at the PLE layer: yield right after it as well.
-    if (hook_ && prefill_phase && il + 1 < c.num_layers &&
-        (std::ranges::binary_search(hook_layers_, il) ||
+    if (hook_ && prefill_phase && v + 1 < visits &&
+        (std::ranges::binary_search(hook_layers_, v) ||
          (ple_cold_ && c.IsPleLayer(il))) &&
         !RunLayerHook(session, error_msg))
       return false;
   }
-  if (end_layer < c.num_layers) {
+  if (end_layer < visits) {
     return true;
   }
   for (auto* checkpoint : checkpoints) {
@@ -1088,20 +1142,28 @@ struct SnapshotHeader {
   float rope_beta_fast;
   float rope_beta_slow;
   std::array<std::int32_t, Config::kMaxPleNgram - 1> ngram_prev;
+  std::uint32_t loop_core_start;
+  std::uint32_t loop_core_end;
+  std::uint32_t loop_passes;
+  std::uint32_t loop_pad;
   std::uint64_t payload_bytes;
 };
 static_assert(std::is_trivially_copyable_v<SnapshotHeader>);
-// The four rope fields must not push payload_bytes off its 8-byte alignment.
-static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
+// The four rope + four loop fields must not push payload_bytes off 8-byte
+// alignment.
+static_assert(offsetof(SnapshotHeader, payload_bytes) == 120);
 
 namespace {
 
-SnapshotHeader MakeSnapshotHeader(const Config& c, bool has_mtp,
-                                  const Session& session) {
+SnapshotHeader MakeSnapshotHeader(const Config& c, LoopSchedule sched,
+                                  bool has_mtp, const Session& session) {
   SnapshotHeader h{};
   h.magic = kSnapshotMagic;
-  h.num_layers = c.num_layers;
+  h.num_layers = sched.NumVisits(c.num_layers);
   h.full_attention_interval = c.full_attention_interval;
+  h.loop_core_start = sched.Active() ? sched.core_start : 0u;
+  h.loop_core_end = sched.Active() ? sched.core_end : 0u;
+  h.loop_passes = sched.Active() ? sched.passes : 1u;
   h.conv_elems = (c.ssm_conv_kernel - 1) * c.SsmConvChannels();
   h.state_elems = c.ssm_num_v_heads * c.ssm_head_dim * c.ssm_head_dim;
   h.kv_row = c.AttentionKvDim();
@@ -1140,7 +1202,16 @@ bool SameGeometry(const SnapshotHeader& h, const SnapshotHeader& mine) {
          h.rope_factor == mine.rope_factor &&
          h.rope_original_context == mine.rope_original_context &&
          h.rope_beta_fast == mine.rope_beta_fast &&
-         h.rope_beta_slow == mine.rope_beta_slow;
+         h.rope_beta_slow == mine.rope_beta_slow &&
+         h.loop_core_start == mine.loop_core_start &&
+         h.loop_core_end == mine.loop_core_end &&
+         h.loop_passes == mine.loop_passes;
+}
+
+bool SnapshotVisitIsLinear(const SnapshotHeader& h, std::uint32_t v) noexcept {
+  const LoopSchedule sched{h.loop_core_start, h.loop_core_end, h.loop_passes};
+  const std::uint32_t phys = sched.PhysOfVisit(v);
+  return ((phys + 1) % h.full_attention_interval) != 0;
 }
 
 }  // namespace
@@ -1167,7 +1238,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
     return session != nullptr ? &session->attention_[il] : nullptr;
   };
   for (std::uint32_t il = 0; il < h.num_layers; ++il) {
-    if (((il + 1) % h.full_attention_interval) != 0) {
+    if (SnapshotVisitIsLinear(h, il)) {
       const auto* l = linear(il);
       if (!region(l != nullptr ? l->conv_state : nullptr,
                   std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
@@ -1191,7 +1262,7 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
   const std::uint64_t block_bytes =
       std::uint64_t{h.blocks} * h.indexer_head_dim * sizeof(__half);
   for (std::uint32_t il = 0; il < h.num_layers; ++il) {
-    if (((il + 1) % h.full_attention_interval) == 0) {
+    if (!SnapshotVisitIsLinear(h, il)) {
       const auto* at = attention(il);
       if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
                   std::uint64_t{h.kv_row} * sizeof(__half)) ||
@@ -1267,8 +1338,8 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
 
 std::uint64_t Executor::SnapshotBytes(const Session& session,
                                       std::uint32_t hidden_rows) const {
-  SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+  SnapshotHeader h = MakeSnapshotHeader(config(), loop_schedule(),
+                                        session.mtp_enabled_, session);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1300,8 +1371,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
     AssignError(error_msg, "kept trunk rows exceed the position or batch");
     return false;
   }
-  SnapshotHeader h =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+  SnapshotHeader h = MakeSnapshotHeader(config(), loop_schedule(),
+                                        session.mtp_enabled_, session);
   h.blocks = session.blocks_;
   h.mtp_blocks = session.mtp_.blocks;
   h.mtp_position = session.mtp_.position;
@@ -1435,7 +1506,8 @@ bool Executor::SaveSnapshot(const Session& session, std::uint32_t hidden_rows,
 std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
                                                std::uint32_t position) const {
   const auto& c = config();
-  auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session);
+  auto h =
+      MakeSnapshotHeader(c, loop_schedule(), session.mtp_enabled_, session);
   h.position = position;
   h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
                  ? position / c.compress_ratio
@@ -1470,8 +1542,8 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   SnapshotHeader h{};
   std::memcpy(&h, payload.data(), sizeof(h));
-  const SnapshotHeader mine =
-      MakeSnapshotHeader(config(), session.mtp_enabled_, session);
+  const SnapshotHeader mine = MakeSnapshotHeader(config(), loop_schedule(),
+                                                 session.mtp_enabled_, session);
   if (!SameGeometry(h, mine)) {
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;

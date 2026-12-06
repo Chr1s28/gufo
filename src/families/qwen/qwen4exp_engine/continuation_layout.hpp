@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 
+#include "src/families/qwen/qwen4exp_engine/loop_schedule.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
@@ -60,7 +61,8 @@ public:
   /// (Dflash2::kWindowBytes), zero for none.
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows,
-                     std::size_t draft_window_bytes = 0);
+                     std::size_t draft_window_bytes = 0,
+                     LoopSchedule loop = {});
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
   }

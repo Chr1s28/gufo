@@ -256,7 +256,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
           mode == core::SessionMode::kSpeculative && model_ &&
                   model_->HasDflash2()
               ? Dflash2::kWindowBytes
-              : 0),
+              : 0,
+          model_ ? model_->GetLoopSchedule() : LoopSchedule{}),
       identity_(std::move(identity)) {
   if ((mode != core::SessionMode::kAutoregressive &&
        mode != core::SessionMode::kSpeculative) ||
@@ -277,6 +278,11 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->executor_->max_speculative());
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
+  if (const auto loop = model_->GetLoopSchedule(); loop.Active()) {
+    put(loop.passes);
+    put(loop.core_start);
+    put(loop.core_end);
+  }
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
   if (int device = 0; hipGetDevice(&device) == hipSuccess)
@@ -465,9 +471,10 @@ gufo::mem::Region* ContinuationAdapter::KvRegion(
     return nullptr;
   // Per attention layer, in layer order: keys and values, and pooled keys.
   const auto& config = model_->config();
+  const auto loop = model_->GetLoopSchedule();
   std::size_t layers = 0;
   for (std::uint32_t layer = 0; layer < component.layer; ++layer)
-    layers += !config.IsLinearLayer(layer);
+    layers += !config.IsLinearLayer(loop.PhysOfVisit(layer));
   if (pooled)
     return layers < native.pooled_regions_.size()
                ? native.pooled_regions_[layers].get()

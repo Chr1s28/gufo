@@ -19,10 +19,12 @@ std::vector<std::uint8_t> Qwen4expCompatibilityIdentity(
     std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
     std::string_view position_policy,
     std::string_view artifact_scheme = ext::kGgufIdentityScheme,
-    std::string_view draft_scheme = ext::kGgufIdentityScheme);
+    std::string_view draft_scheme = ext::kGgufIdentityScheme,
+    std::string_view loop_adapter_sha256 = {}, std::uint32_t loop_passes = 1);
 
 std::vector<std::uint8_t> Qwen4expProcessIdentity(
     const void* model, std::uint32_t max_context, bool use_mtp,
-    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency);
+    std::uint32_t max_draft_tokens, std::uint32_t decode_concurrency,
+    std::string_view loop_adapter_sha256 = {}, std::uint32_t loop_passes = 1);
 
 }  // namespace gufo::models::qwen4exp

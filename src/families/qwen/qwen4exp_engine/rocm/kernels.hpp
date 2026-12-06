@@ -39,7 +39,7 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
 }
 /// Rollback inputs of every linear-attention layer (RestoreGdnLayers).
 struct GdnRestoreLayers {
-  static constexpr int kMax = 40;
+  static constexpr int kMax = 128;
   float* state[kMax]{};
   RollbackRows rows[kMax]{};
   float* conv[kMax]{};
@@ -75,7 +75,7 @@ struct GdnChainWords {
 };
 /// The chains of every linear-attention layer (ApplyGdnChains).
 struct GdnChainLayers {
-  static constexpr int kMax = 40;
+  static constexpr int kMax = 128;
   float* state[kMax]{};
   const float* ring[kMax]{};
   int count{0};
